@@ -56,7 +56,9 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
         DocumentsContract.Document.COLUMN_LAST_MODIFIED, DocumentsContract.Document.COLUMN_FLAGS
     };
     private FgTeraboxClient client;
-    private HandlerThread workerThread;
+    private final HandlerThread[] rangeWorkers=new HandlerThread[3];
+    private final java.util.concurrent.atomic.AtomicInteger nextRangeWorker=
+        new java.util.concurrent.atomic.AtomicInteger();
     private final ExecutorService listingWorker=Executors.newSingleThreadExecutor(r->{
         Thread t=new Thread(r,"asterion-saf-list");
         t.setDaemon(true);
@@ -92,6 +94,7 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
     // Custom queryArgs understood by AsterionCore, not by the system picker.
     public static final String PAGE_OFFSET="asterion.page.offset";
     public static final String PAGE_LIMIT="asterion.page.limit";
+    public static final String PAGE_REQUIRE_FRESH="asterion.page.require_fresh";
     private static final int INDEX_PAGE_SIZE=100;
     private static final long METADATA_FRESH_MS=15*60*1000L;
     private final ExecutorService pageWorkers=Executors.newFixedThreadPool(4,r->{
@@ -210,8 +213,10 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
     }
     @Override public boolean onCreate() {
         client = new FgTeraboxClient(getContext());
-        workerThread = new HandlerThread("asterion-terabox-range");
-        workerThread.start();
+        for(int i=0;i<rangeWorkers.length;i++){
+            rangeWorkers[i]=new HandlerThread("asterion-terabox-range-"+i);
+            rangeWorkers[i].start();
+        }
         return true;
     }
     @Override public Cursor queryRoots(String[] projection) {
@@ -251,6 +256,10 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
         if (!dir) add(row, rows, DocumentsContract.Document.COLUMN_SIZE, item.optLong("size", -1));
         add(row, rows, DocumentsContract.Document.COLUMN_LAST_MODIFIED,
             item.optLong("server_mtime", 0) * 1000L);
+        if(!dir){
+            add(row,rows,"md5",item.optString("md5",""));
+            add(row,rows,"asterion.fs_id",item.optString("fs_id",""));
+        }
         add(row, rows, DocumentsContract.Document.COLUMN_FLAGS,
             !dir&&FgTeraboxClient.image(name)?
                 DocumentsContract.Document.FLAG_SUPPORTS_THUMBNAIL:0);
@@ -319,7 +328,8 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
                offset/INDEX_PAGE_SIZE>=100000)
                 throw new IOException("Invalid paged directory query");
             final int firstPage=offset/INDEX_PAGE_SIZE+1;
-            boolean ready=true;
+            boolean ready=true,fresh=true;
+            boolean requireFresh=args.getBoolean(PAGE_REQUIRE_FRESH,false);
             boolean terminal=false;
             for(int i=0;i<limit/INDEX_PAGE_SIZE;i++){
                 int page=firstPage+i;
@@ -328,8 +338,8 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
                 JSONArray cached=readMetadataPage(cache);
                 boolean stale=cache.isFile()&&
                     System.currentTimeMillis()-cache.lastModified()>METADATA_FRESH_MS;
-                if(cached==null||stale)queuePage(folder,page,key,cache);
-                if(cached==null){ready=false;continue;}
+                if(cached==null||stale){queuePage(folder,page,key,cache);fresh=false;}
+                if(cached==null||(stale&&requireFresh)){ready=false;continue;}
                 for(int j=0;j<cached.length();j++){
                     JSONObject item=cached.optJSONObject(j);
                     if(item==null)continue;
@@ -351,6 +361,7 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
             Bundle result=new Bundle();
             result.putBoolean(DocumentsContract.EXTRA_LOADING,!ready);
             result.putBoolean("asterion.page.ready",ready);
+            result.putBoolean("asterion.page.fresh",fresh&&ready);
             result.putInt("asterion.page.number",firstPage);
             result.putInt("asterion.page.size",limit);
             rows.setExtras(result);
@@ -369,7 +380,7 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
         return b.toString();
     }
     private File pageFile(String key)throws IOException{
-        File dir=new File(getContext().getFilesDir(),"terabox-metadata-v1");
+        File dir=new File(getContext().getFilesDir(),"terabox-metadata-v2");
         if(!dir.isDirectory()&&!dir.mkdirs())throw new IOException("Cannot create private metadata index");
         return new File(dir,key+".json");
     }
@@ -410,7 +421,14 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
                     kept.put("isdir",item.optInt("isdir",0));
                     kept.put("size",item.optLong("size",-1L));
                     kept.put("server_mtime",item.optLong("server_mtime",0L));
+                    kept.put("md5",item.optString("md5",""));
+                    kept.put("fs_id",item.optString("fs_id",""));
                     minimal.put(kept);
+                }
+                // Refresh the age of an unchanged metadata page without rewriting it.
+                JSONArray previous=readMetadataPage(file);
+                if(previous!=null&&previous.toString().equals(minimal.toString())&&file.setLastModified(System.currentTimeMillis())){
+                    failedPages.remove(key);return;
                 }
                 // Write metadata only (no thumbnails/original bytes), atomically.
                 File temp=new File(file.getParentFile(),key+".part");
@@ -570,14 +588,18 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
                                 long position = offset + done;
                                 if (block == null || position < blockOffset ||
                                     position >= blockOffset + block.length) {
-                                    blockOffset = position;
-                                    // Larger image entries in ZIP64 may need many sequential
-                                    // byte ranges. Cache a bounded 2 MiB cloud block
-                                    // in memory only; do not write page data to disk.
-                                    long blockSize=cloudPath.toLowerCase(java.util.Locale.ROOT)
-                                        .matches(".*\\.(zip|cbz|epub)$")?2L*1024*1024:512L*1024;
-                                    int fetch = (int)Math.min(blockSize, fileSize - position);
-                                    block = client.readRange(cloudPath, position, fetch);
+                                    boolean sequential=block!=null&&position==blockOffset+block.length;
+                                    boolean archive=cloudPath.toLowerCase(java.util.Locale.ROOT)
+                                        .matches(".*\\.(zip|zipmod|cbz|epub)$");
+                                    // The buffer belongs to this active FD only. Grow on
+                                    // sequential archive reads, never on a random seek.
+                                    int initial=archive?1024*1024:512*1024;
+                                    int window=archive&&sequential?
+                                        Math.min(8*1024*1024,Math.max(initial,block.length*2)):initial;
+                                    int fetch=(int)Math.min((long)window,fileSize-position);
+                                    byte[] next=client.readRange(cloudPath,position,fetch);
+                                    if(next==null||next.length!=fetch)throw new IOException("Incomplete cloud range");
+                                    blockOffset=position;block=next;
                                     if (block.length == 0) throw new IOException("Unexpected end of cloud file");
                                 }
                                 int index = (int)(position - blockOffset);
@@ -592,7 +614,7 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
                         }
                     }
                     @Override public void onRelease() { block = null; }
-                }, new Handler(workerThread.getLooper()));
+                }, new Handler(rangeWorkers[(nextRangeWorker.getAndIncrement() & Integer.MAX_VALUE)%rangeWorkers.length].getLooper()));
         } catch (Exception ex) { throw unavailable(ex); }
     }
     private static java.io.FileNotFoundException unavailable(Exception exception) {
