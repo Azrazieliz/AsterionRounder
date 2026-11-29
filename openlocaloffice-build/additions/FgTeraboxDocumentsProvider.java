@@ -337,14 +337,16 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
                 File cache=pageFile(key);
                 JSONArray cached=readMetadataPage(cache);
                 boolean stale=cache.isFile()&&
-                    System.currentTimeMillis()-cache.lastModified()>METADATA_FRESH_MS;
+                    (System.currentTimeMillis()<cache.lastModified()||
+                     System.currentTimeMillis()-cache.lastModified()>METADATA_FRESH_MS);
                 if(cached==null||stale){queuePage(folder,page,key,cache);fresh=false;}
                 if(cached==null||(stale&&requireFresh)){ready=false;continue;}
                 for(int j=0;j<cached.length();j++){
                     JSONObject item=cached.optJSONObject(j);
-                    if(item==null)continue;
+                    if(item==null)throw new IOException("Malformed cached metadata page");
                     String cloudPath=item.optString("path","");
-                    if(cloudPath.startsWith("/"))addDocument(rows,item,cloudPath);
+                    if(!directChild(folder,cloudPath))throw new IOException("Invalid cached child path");
+                    addDocument(rows,item,cloudPath);
                 }
                 if(cached.length()<INDEX_PAGE_SIZE){terminal=true;break;}
             }
@@ -369,6 +371,13 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
                 DocumentsContract.buildChildDocumentsUri(AUTHORITY,documentId));
             return rows;
         }catch(Exception e){throw unavailable(e);}
+    }
+    private static boolean directChild(String folder,String child){
+        String prefix=folder.equals("/")?"/":folder+"/";
+        if(!child.startsWith(prefix)||child.length()==prefix.length())return false;
+        String name=child.substring(prefix.length());
+        return !name.equals(".")&&!name.equals("..")&&name.indexOf('/')<0&&
+               name.indexOf('\\')<0&&name.indexOf('\r')<0&&name.indexOf('\n')<0;
     }
     private String pageKey(String folder,int page)throws Exception{
         String scope=client.metadataScope();
@@ -408,13 +417,20 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
         pageWorkers.execute(()->{
             try{
                 // Reuse the SAME native TeraBox metadata cache as Rounder browsing.
-                JSONArray cloud=client.listPageCached(folder,page);
+                // This worker runs only for a missing or expired page. A cached
+                // listing must not renew its own freshness without a server check.
+                JSONArray cloud=client.listPage(folder,page);
+                if(cloud==null||cloud.length()>INDEX_PAGE_SIZE)throw new IOException("Invalid provider page size");
                 JSONArray minimal=new JSONArray();
+                Set<String> seen=new HashSet<>();
                 for(int i=0;i<cloud.length();i++){
                     JSONObject item=cloud.optJSONObject(i);
-                    if(item==null)continue;
+                    if(item==null)throw new IOException("Malformed provider row");
                     String full=item.optString("path","");
-                    if(!full.startsWith("/"))continue;
+                    if(!directChild(folder,full)||!seen.add(full))throw new IOException("Invalid or duplicate provider row");
+                    int isdir=item.optInt("isdir",-1);
+                    if(isdir!=0&&isdir!=1)throw new IOException("Invalid provider row type");
+                    if(isdir==0&&item.optLong("size",-1)<0)throw new IOException("Missing provider size");
                     JSONObject kept=new JSONObject();
                     kept.put("path",full);
                     kept.put("server_filename",item.optString("server_filename",""));
@@ -426,6 +442,7 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
                     minimal.put(kept);
                 }
                 // Refresh the age of an unchanged metadata page without rewriting it.
+                if(!key.equals(pageKey(folder,page)))throw new IOException("Provider account changed");
                 JSONArray previous=readMetadataPage(file);
                 if(previous!=null&&previous.toString().equals(minimal.toString())&&file.setLastModified(System.currentTimeMillis())){
                     failedPages.remove(key);return;
@@ -437,10 +454,10 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
                 try(FileOutputStream stream=new FileOutputStream(temp)){
                     stream.write(bytes);stream.getFD().sync();
                 }
-                if(!temp.renameTo(file)){
-                    if(file.exists()&&!file.delete()||!temp.renameTo(file))
-                        throw new IOException("Unable to store metadata page");
-                }
+                try{
+                    if(!key.equals(pageKey(folder,page)))throw new IOException("Provider account changed");
+                    android.system.Os.rename(temp.getAbsolutePath(),file.getAbsolutePath());
+                }finally{if(temp.exists())temp.delete();}
                 failedPages.remove(key);
             }catch(Exception ex){
                 failedPages.put(key,android.os.SystemClock.elapsedRealtime()+5000L);
