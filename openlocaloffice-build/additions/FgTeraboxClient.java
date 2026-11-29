@@ -709,24 +709,27 @@ public final class FgTeraboxClient {
                     }
                     if(status!=206 && !(status==200&&offset==0))
                         throw new IOException("TeraBox range unsupported (HTTP "+status+")");
+                    int expected=requested;
                     if(status==206){
                         String range=c.getHeaderField("Content-Range");
                         java.util.regex.Matcher identity=java.util.regex.Pattern
                             .compile("bytes ([0-9]+)-([0-9]+)/([0-9]+|\\*)")
                             .matcher(range==null?"":range);
                         if(!identity.matches()||Long.parseLong(identity.group(1))!=offset||
-                           Long.parseLong(identity.group(2))!=Math.addExact(offset,requested-1L))
+                           Long.parseLong(identity.group(2))<offset||
+                           Long.parseLong(identity.group(2))>Math.addExact(offset,requested-1L))
                             throw new IOException("TeraBox returned an incorrect byte range");
+                        expected=(int)(Long.parseLong(identity.group(2))-offset+1);
                     }
                     try(InputStream in=c.getInputStream();
                         ByteArrayOutputStream bytes=new ByteArrayOutputStream(requested)){
                         byte[] buffer=new byte[32768];
-                        while(bytes.size()<requested){
-                            int n=in.read(buffer,0,Math.min(buffer.length,requested-bytes.size()));
+                        while(bytes.size()<expected){
+                            int n=in.read(buffer,0,Math.min(buffer.length,expected-bytes.size()));
                             if(n<0)break;
                             if(n>0)bytes.write(buffer,0,n);
                         }
-                        if(bytes.size()!=requested)throw new IOException("Incomplete TeraBox byte range");
+                        if(bytes.size()!=expected)throw new IOException("Incomplete TeraBox byte range");
                         return bytes.toByteArray();
                     }
                 }finally{c.disconnect();}
