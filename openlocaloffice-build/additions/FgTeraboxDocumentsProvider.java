@@ -598,7 +598,7 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
                                         Math.min(8*1024*1024,Math.max(initial,block.length*2)):initial;
                                     int fetch=(int)Math.min((long)window,fileSize-position);
                                     byte[] next=client.readRange(cloudPath,position,fetch);
-                                    if(next==null||next.length!=fetch)throw new IOException("Incomplete cloud range");
+                                    if(next==null||next.length<=0||next.length>fetch)throw new IOException("Incomplete cloud range");
                                     blockOffset=position;block=next;
                                     if (block.length == 0) throw new IOException("Unexpected end of cloud file");
                                 }
