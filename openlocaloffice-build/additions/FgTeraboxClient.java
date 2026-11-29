@@ -675,7 +675,7 @@ public final class FgTeraboxClient {
      * DocumentsProvider for PDF, ZIP64, video and image decoders.
      */
     public byte[] readRange(String path,long offset,int requested) throws Exception{
-        if(offset<0||requested<1||requested>2*1024*1024)
+        if(offset<0||requested<1||requested>8*1024*1024)
             throw new IllegalArgumentException("Invalid byte range");
         String safe=safePath(path);
         for(int attempt=0;attempt<2;attempt++){
@@ -711,7 +711,11 @@ public final class FgTeraboxClient {
                         throw new IOException("TeraBox range unsupported (HTTP "+status+")");
                     if(status==206){
                         String range=c.getHeaderField("Content-Range");
-                        if(range==null||!range.startsWith("bytes "+offset+"-"))
+                        java.util.regex.Matcher identity=java.util.regex.Pattern
+                            .compile("bytes ([0-9]+)-([0-9]+)/([0-9]+|\\*)")
+                            .matcher(range==null?"":range);
+                        if(!identity.matches()||Long.parseLong(identity.group(1))!=offset||
+                           Long.parseLong(identity.group(2))!=Math.addExact(offset,requested-1L))
                             throw new IOException("TeraBox returned an incorrect byte range");
                     }
                     try(InputStream in=c.getInputStream();
@@ -722,6 +726,7 @@ public final class FgTeraboxClient {
                             if(n<0)break;
                             if(n>0)bytes.write(buffer,0,n);
                         }
+                        if(bytes.size()!=requested)throw new IOException("Incomplete TeraBox byte range");
                         return bytes.toByteArray();
                     }
                 }finally{c.disconnect();}
