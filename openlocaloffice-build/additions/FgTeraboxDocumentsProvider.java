@@ -97,12 +97,16 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
     public static final String PAGE_REQUIRE_FRESH="asterion.page.require_fresh";
     private static final int INDEX_PAGE_SIZE=100;
     private static final long METADATA_FRESH_MS=15*60*1000L;
-    private final ExecutorService pageWorkers=Executors.newFixedThreadPool(4,r->{
-        Thread thread=new Thread(r,"asterion-metadata-page");
-        thread.setDaemon(true);return thread;
-    });
+    private final ExecutorService pageWorkers=new java.util.concurrent.ThreadPoolExecutor(4,4,0L,
+        java.util.concurrent.TimeUnit.MILLISECONDS,new java.util.concurrent.ArrayBlockingQueue<>(64),r->{
+            Thread thread=new Thread(r,"asterion-metadata-page");
+            thread.setDaemon(true);return thread;
+        });
     private final Set<String> pageFlights=ConcurrentHashMap.newKeySet();
-    private final Map<String,Long> failedPages=new ConcurrentHashMap<>();
+    private final Map<String,Long> failedPages=java.util.Collections.synchronizedMap(
+        new LinkedHashMap<String,Long>(64,0.75f,true){
+            @Override protected boolean removeEldestEntry(Map.Entry<String,Long> oldest){return size()>512;}
+        });
 
 
     public static Uri uriFor(String path) {
@@ -318,6 +322,8 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
         final MatrixCursor rows=new MatrixCursor(projection==null?DOC_COLUMNS:projection);
         try{
             if(!client.configured())throw new IOException("TeraBox is disconnected");
+            final String scope=client.metadataScope();
+            client.requireRangeScope(scope);
             final String folder=path(documentId);
             final int offset=args.getInt(PAGE_OFFSET,-1);
             final int limit=args.getInt(PAGE_LIMIT,INDEX_PAGE_SIZE);
@@ -333,13 +339,14 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
             boolean terminal=false;
             for(int i=0;i<limit/INDEX_PAGE_SIZE;i++){
                 int page=firstPage+i;
-                String key=pageKey(folder,page);
+                client.requireRangeScope(scope);
+                String key=pageKey(scope,folder,page);
                 File cache=pageFile(key);
                 JSONArray cached=readMetadataPage(cache);
                 boolean stale=cache.isFile()&&
                     (System.currentTimeMillis()<cache.lastModified()||
                      System.currentTimeMillis()-cache.lastModified()>METADATA_FRESH_MS);
-                if(cached==null||stale){queuePage(folder,page,key,cache);fresh=false;}
+                if(cached==null||stale){queuePage(scope,folder,page,key,cache);fresh=false;}
                 if(cached==null||(stale&&requireFresh)){ready=false;continue;}
                 for(int j=0;j<cached.length();j++){
                     JSONObject item=cached.optJSONObject(j);
@@ -353,13 +360,14 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
             if(!terminal && firstPage+limit/INDEX_PAGE_SIZE<99998){
                 for(int lookahead=0;lookahead<2;lookahead++){
                     int next=firstPage+limit/INDEX_PAGE_SIZE+lookahead;
-                    String key=pageKey(folder,next),name=key;
-                    File file=pageFile(name);
+                    String key=pageKey(scope,folder,next);
+                    File file=pageFile(key);
                     if(!file.isFile()||
                        System.currentTimeMillis()-file.lastModified()>METADATA_FRESH_MS)
-                        queuePage(folder,next,key,file);
+                        queuePage(scope,folder,next,key,file);
                 }
             }
+            client.requireRangeScope(scope);
             Bundle result=new Bundle();
             result.putBoolean(DocumentsContract.EXTRA_LOADING,!ready);
             result.putBoolean("asterion.page.ready",ready);
@@ -379,9 +387,7 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
         return !name.equals(".")&&!name.equals("..")&&name.indexOf('/')<0&&
                name.indexOf('\\')<0&&name.indexOf('\r')<0&&name.indexOf('\n')<0;
     }
-    private String pageKey(String folder,int page)throws Exception{
-        String scope=client.metadataScope();
-        if(scope==null||scope.isEmpty())throw new IOException("No TeraBox session scope");
+    private String pageKey(String scope,String folder,int page)throws Exception{
         byte[] digest=MessageDigest.getInstance("SHA-256").digest(
             (scope+"|"+folder+"|"+page).getBytes(StandardCharsets.UTF_8));
         StringBuilder b=new StringBuilder();
@@ -394,32 +400,34 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
         return new File(dir,key+".json");
     }
     private JSONArray readMetadataPage(File cache){
-        if(!cache.isFile()||cache.length()>256*1024)return null;
-        try{
-            byte[] bytes=new byte[(int)cache.length()];
-            try(java.io.FileInputStream input=new java.io.FileInputStream(cache)){
-                int pos=0;
-                while(pos<bytes.length){
-                    int got=input.read(bytes,pos,bytes.length-pos);
-                    if(got<0)throw new IOException("Incomplete metadata page");
-                    pos+=got;
-                }
+        try(java.io.FileInputStream input=new java.io.FileInputStream(cache)){
+            // Size and bytes come from the same inode when a writer
+            // atomically renames a newer page over this pathname.
+            long size=input.getChannel().size();
+            if(size<2||size>256*1024)return null;
+            byte[] bytes=new byte[(int)size];
+            int pos=0;
+            while(pos<bytes.length){
+                int got=input.read(bytes,pos,bytes.length-pos);
+                if(got<=0)throw new IOException("Incomplete metadata page");
+                pos+=got;
             }
             return new JSONArray(new String(bytes,StandardCharsets.UTF_8));
         }catch(Exception e){
-            cache.delete();
+            // A failed reader must not remove a newer valid renamed page.
             return null;
         }
     }
-    private void queuePage(String folder,int page,String key,File file){
+    private void queuePage(String scope,String folder,int page,String key,File file){
         long now=android.os.SystemClock.elapsedRealtime();
         if(now<failedPages.getOrDefault(key,0L)||!pageFlights.add(key))return;
-        pageWorkers.execute(()->{
+        try{pageWorkers.execute(()->{
             try{
+                client.requireRangeScope(scope);
                 // Reuse the SAME native TeraBox metadata cache as Rounder browsing.
                 // This worker runs only for a missing or expired page. A cached
                 // listing must not renew its own freshness without a server check.
-                JSONArray cloud=client.listPage(folder,page);
+                JSONArray cloud=client.listPage(folder,page,scope);
                 if(cloud==null||cloud.length()>INDEX_PAGE_SIZE)throw new IOException("Invalid provider page size");
                 JSONArray minimal=new JSONArray();
                 Set<String> seen=new HashSet<>();
@@ -442,7 +450,7 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
                     minimal.put(kept);
                 }
                 // Refresh the age of an unchanged metadata page without rewriting it.
-                if(!key.equals(pageKey(folder,page)))throw new IOException("Provider account changed");
+                client.requireRangeScope(scope);
                 JSONArray previous=readMetadataPage(file);
                 if(previous!=null&&previous.toString().equals(minimal.toString())&&file.setLastModified(System.currentTimeMillis())){
                     failedPages.remove(key);return;
@@ -455,7 +463,7 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
                     stream.write(bytes);stream.getFD().sync();
                 }
                 try{
-                    if(!key.equals(pageKey(folder,page)))throw new IOException("Provider account changed");
+                    client.requireRangeScope(scope);
                     android.system.Os.rename(temp.getAbsolutePath(),file.getAbsolutePath());
                 }finally{if(temp.exists())temp.delete();}
                 failedPages.remove(key);
@@ -469,7 +477,10 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
                     DocumentsContract.buildChildDocumentsUri(AUTHORITY,"tb:"+folder),null);
                 }catch(Exception ignored){}
             }
-        });
+        });}catch(java.util.concurrent.RejectedExecutionException busy){
+            pageFlights.remove(key);
+            failedPages.put(key,android.os.SystemClock.elapsedRealtime()+500L);
+        }
         // Fetch the next two pages concurrently, but only on the foreground
         // consumer's request; avoid 100K unbounded queued tasks.
         if(page==1||page%4==0) android.util.Log.d("FG_TERA_PROVIDER","Paged metadata fetch active");
@@ -578,7 +589,13 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
     private static final long RANGE_MEMORY_LIMIT=24L*1024*1024;
     private static final int RANGE_WINDOW_LIMIT=64;
     private final Object rangeLock=new Object();
-    private final Map<String,Integer> activeRangeIdentities=new HashMap<>();
+    private final Map<String,ActiveRange> activeRangeIdentities=new HashMap<>();
+    private static final class ActiveRange {
+        final String identity;
+        final FgTeraboxClient.PinnedFile file;
+        int refs=1;
+        ActiveRange(String identity,FgTeraboxClient.PinnedFile file){this.identity=identity;this.file=file;}
+    }
     private final LinkedHashMap<String,RangeWindow> rangeWindows=
         new LinkedHashMap<>(24,0.75f,true);
     private final ArrayList<RangeFlight> rangeFlights=new ArrayList<>();
@@ -608,7 +625,7 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
         }
     }
     private static String rangeKey(String identity,long start){return identity+"\n"+start;}
-    private String retain(String scope,FgTeraboxClient.PinnedFile file)throws IOException{
+    private ActiveRange retain(String scope,FgTeraboxClient.PinnedFile file)throws IOException{
         // If filemeta provided no certified revision, never share bytes
         // with another opened descriptor (including same path and size).
         String identity=scope+"\n"+file.path+"\n"+file.size+"\n"+
@@ -618,17 +635,19 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
             if(!scope.equals(windowScope)){
                 rangeWindows.clear();rangeBytes=0;windowScope=scope;
             }
-            Integer refs=activeRangeIdentities.get(identity);
-            activeRangeIdentities.put(identity,refs==null?1:refs+1);
+            ActiveRange active=activeRangeIdentities.get(identity);
+            if(active!=null){active.refs++;return active;}
+            active=new ActiveRange(identity,file);
+            activeRangeIdentities.put(identity,active);
+            return active;
         }
-        return identity;
     }
     private void release(String identity){
         if(identity==null)return;
         synchronized(rangeLock){
-            Integer refs=activeRangeIdentities.get(identity);
-            if(refs==null)return;
-            if(refs>1){activeRangeIdentities.put(identity,refs-1);return;}
+            ActiveRange active=activeRangeIdentities.get(identity);
+            if(active==null)return;
+            if(--active.refs>0)return;
             activeRangeIdentities.remove(identity);
             java.util.Iterator<RangeWindow> rows=rangeWindows.values().iterator();
             while(rows.hasNext()){
@@ -701,7 +720,7 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
             client.requireRangeScope(scope);
             long size=hintedLength(documentId);
             if(size<0){
-                JSONObject details=client.fileDetails(cloudPath);
+                JSONObject details=client.fileDetails(cloudPath,scope);
                 if(details.optInt("isdir",0)!=0)throw new IOException("Cannot open a cloud folder");
                 size=details.optLong("size",-1);
             }
@@ -731,7 +750,8 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
                             if(request==0||offset>=fileSize)return 0;
                             if(file==null){
                                 FgTeraboxClient.PinnedFile pinned=client.pinRangeFile(cloudPath,scope,fileSize);
-                                identity=retain(scope,pinned);file=pinned;
+                                ActiveRange active=retain(scope,pinned);
+                                identity=active.identity;file=active.file;
                             }
                             int remaining=(int)Math.min(request,fileSize-offset);
                             int done=0;
