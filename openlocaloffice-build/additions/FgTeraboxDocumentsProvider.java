@@ -367,6 +367,7 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
             return queryChildDocuments(documentId,projection,(String)null);
         final MatrixCursor rows=new MatrixCursor(projection==null?DOC_COLUMNS:projection);
         try{
+            if(isExactId(documentId))throw new IOException("An indexed file cannot list children");
             if(!client.configured())throw new IOException("TeraBox is disconnected");
             final String scope=client.metadataScope();
             client.requireRangeScope(scope);
@@ -536,6 +537,7 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
             throws java.io.FileNotFoundException {
         MatrixCursor rows=new MatrixCursor(projection==null?DOC_COLUMNS:projection);
         try{
+            if(isExactId(parentDocumentId))throw new IOException("An indexed file cannot list children");
             String folder=path(parentDocumentId);
             int page=firstPage(parentDocumentId);
             String group=folder+"#"+page;
@@ -623,6 +625,7 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
     @Override public String getDocumentType(String documentId) throws java.io.FileNotFoundException {
         try{
             String p=path(documentId);
+            if(isExactId(documentId))return FgTeraboxClient.mime(p);
             if("/".equals(p)||isContinuation(documentId))
                 return DocumentsContract.Document.MIME_TYPE_DIR;
             JSONObject item;
