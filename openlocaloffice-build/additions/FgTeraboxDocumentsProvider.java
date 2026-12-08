@@ -615,10 +615,9 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
                                     // window. Only contiguous data reads on the same
                                     // active KK card FD grow toward its request bound.
                                     int initial=archive?1024*1024:512*1024;
-                                    int window=initial;
-                                    if(archive&&sequential)
-                                        window=Math.min(8*1024*1024,Math.max(initial,block.length*2));
-                                    else if(kkCard&&sequential)
+                                    int window=archive&&sequential?
+                                        Math.min(8*1024*1024,Math.max(initial,block.length*2)):initial;
+                                    if(kkCard&&sequential)
                                         window=Math.min(2*1024*1024,Math.max(initial,block.length*2));
                                     int fetch=(int)Math.min((long)window,fileSize-position);
                                     byte[] next=client.readRange(cloudPath,position,fetch);
