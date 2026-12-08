@@ -206,12 +206,12 @@ jobs:
           grep -Fq 'reading-volatile-v3' app/src/main/java/com/openlocal/office/core/RemoteBookSpool.java
           grep -Fq 'requested>8*1024*1024' app/src/main/java/com/openlocal/office/core/FgTeraboxClient.java
           grep -Fq 'int window=archive&&sequential?' app/src/main/java/com/openlocal/office/core/FgTeraboxDocumentsProvider.java
-          grep -Fq 'Math.min(8*1024*1024,Math.max(initial,block.length*2))' app/src/main/java/com/openlocal/office/core/FgTeraboxDocumentsProvider.java
+          grep -Fq 'Math.min(8*1024*1024,Math.max(initial,lastWindowBytes*2))' app/src/main/java/com/openlocal/office/core/FgTeraboxDocumentsProvider.java
           grep -Fq 'session-' app/src/main/java/com/openlocal/office/core/FgMediaPlayer.java
           grep -Fq 'Legacy full-document cache cleanup' app/src/main/java/com/openlocal/office/MainActivity.java
           ! grep -Fq 'ARCHIVE_NATIVE_SAMPLE_REQUESTED' app/src/main/assets/universal-reader.js
           ! grep -Fq 'IMAGE_NATIVE_FALLBACK_REQUESTED' app/src/main/assets/reader-controls.js
-          grep -Fq 'liveLink' app/src/main/java/com/openlocal/office/core/FgTeraboxClient.java
+          grep -Fq 'scopedLink' app/src/main/java/com/openlocal/office/core/FgTeraboxClient.java
           grep -Fq 'public final class FgTeraboxMediaDataSource' app/src/main/java/com/openlocal/office/core/FgTeraboxMediaDataSource.java
           node --check app/src/main/assets/universal-reader.js
           node --check app/src/main/assets/epub-reader.js
