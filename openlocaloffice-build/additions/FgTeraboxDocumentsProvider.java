@@ -147,6 +147,42 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
             android.util.Base64.NO_PADDING);
         return "tbmore:"+page+":"+encoded;
     }
+    // Optional consumer-only snapshot ID. Browser cursors still emit the
+    // old tb/tb2 IDs, so existing SAF grants and pickers remain compatible.
+    private static final java.util.regex.Pattern EXACT_ID=java.util.regex.Pattern.compile(
+        "tb3:([A-Za-z0-9_-]+)\\.([0-9]+)\\.([0-9a-f]{32})");
+    private static boolean isExactId(String id){return id!=null&&id.startsWith("tb3:");}
+    private static final class ExactId {
+        final String path,md5;
+        final long size;
+        ExactId(String path,long size,String md5){this.path=path;this.size=size;this.md5=md5;}
+    }
+    private static ExactId exactId(String id)throws IOException {
+        if(id.length()>8192)throw new IOException("Indexed TeraBox document ID too large");
+        java.util.regex.Matcher m=EXACT_ID.matcher(id);
+        if(!m.matches())throw new IOException("Malformed indexed TeraBox document ID");
+        try{
+            int flags=android.util.Base64.URL_SAFE|android.util.Base64.NO_WRAP|android.util.Base64.NO_PADDING;
+            byte[] raw=android.util.Base64.decode(m.group(1),flags);
+            if(!android.util.Base64.encodeToString(raw,flags).equals(m.group(1)))
+                throw new IOException("Noncanonical indexed TeraBox path");
+            String decoded=StandardCharsets.UTF_8.newDecoder()
+                .decode(java.nio.ByteBuffer.wrap(raw)).toString();
+            if(!decoded.startsWith("/")||decoded.length()<2||decoded.endsWith("/")||
+                decoded.indexOf('\\')>=0||decoded.indexOf('\r')>=0||
+                decoded.indexOf('\n')>=0||decoded.indexOf(0)>=0)
+                throw new IOException("Unsafe indexed TeraBox path");
+            for(String part:decoded.substring(1).split("/",-1))
+                if(part.isEmpty()||part.equals(".")||part.equals(".."))
+                    throw new IOException("Unsafe indexed TeraBox path");
+            long length=Long.parseLong(m.group(2));
+            if(!Long.toString(length).equals(m.group(2)))
+                throw new IOException("Noncanonical indexed TeraBox length");
+            return new ExactId(decoded,length,m.group(3));
+        }catch(IllegalArgumentException ex){
+            throw new IOException("Malformed indexed TeraBox document ID",ex);
+        }
+    }
     private static String path(String docId) throws IOException {
         if(docId==null)throw new IOException("Missing TeraBox document ID");
         String p;
@@ -160,7 +196,8 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
             }catch(IllegalArgumentException ex){
                 throw new IOException("Invalid continuation folder",ex);
             }
-        }else if(docId.startsWith("tb2:")){
+        }else if(isExactId(docId))return exactId(docId).path;
+        else if(docId.startsWith("tb2:")){
             int split=docId.lastIndexOf('.');
             if(split<=4)throw new IOException("Malformed TeraBox document ID");
             try{
@@ -189,8 +226,8 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
         catch(Exception ignored){return -1;}
     }
     private static long hintedLength(String docId){
-        if(docId==null||!docId.startsWith("tb2:"))return -1;
-        try{return Long.parseLong(docId.substring(docId.lastIndexOf('.')+1));}
+        if(docId==null||(!docId.startsWith("tb2:")&&!isExactId(docId)))return -1;
+        try{return isExactId(docId)?exactId(docId).size:Long.parseLong(docId.substring(docId.lastIndexOf('.')+1));}
         catch(Exception ignored){return -1;}
     }
     /** Standard Android SAF thumbnail API. AsterionCore can request a
@@ -201,8 +238,8 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
             String documentId,android.graphics.Point sizeHint,CancellationSignal signal)
             throws java.io.FileNotFoundException {
         try{
-            if(isContinuation(documentId))
-                throw new IOException("Pagination folders have no preview");
+            if(isContinuation(documentId)||isExactId(documentId))
+                throw new IOException("Document does not support a path-only thumbnail");
             String cloud=path(documentId);
             if(!FgTeraboxClient.image(cloud))
                 throw new IOException("Not an image with a cloud thumbnail");
@@ -240,6 +277,9 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
         if (cursor.getColumnIndex(column) >= 0) row.add(column, value);
     }
     private void addDocument(MatrixCursor rows, JSONObject item, String cloudPath) {
+        addDocument(rows,item,cloudPath,null);
+    }
+    private void addDocument(MatrixCursor rows, JSONObject item, String cloudPath,String exactDocumentId) {
         MatrixCursor.RowBuilder row = rows.newRow();
         boolean dir = item.optInt("isdir", 0) != 0 || "/".equals(cloudPath);
         String name = item.optString("server_filename", "");
@@ -253,7 +293,8 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
                 android.util.Base64.NO_PADDING);
             docId="tb2:"+encoded+"."+fileSize;
         }
-        add(row, rows, DocumentsContract.Document.COLUMN_DOCUMENT_ID, docId);
+        add(row, rows, DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            exactDocumentId==null?docId:exactDocumentId);
         add(row, rows, DocumentsContract.Document.COLUMN_DISPLAY_NAME, name);
         add(row, rows, DocumentsContract.Document.COLUMN_MIME_TYPE,
             dir ? DocumentsContract.Document.MIME_TYPE_DIR : FgTeraboxClient.mime(name));
@@ -265,7 +306,7 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
             add(row,rows,"asterion.fs_id",item.optString("fs_id",""));
         }
         add(row, rows, DocumentsContract.Document.COLUMN_FLAGS,
-            !dir&&FgTeraboxClient.image(name)?
+            exactDocumentId==null&&!dir&&FgTeraboxClient.image(name)?
                 DocumentsContract.Document.FLAG_SUPPORTS_THUMBNAIL:0);
     }
     private void addContinuation(MatrixCursor rows,String folder,int page){
@@ -305,7 +346,12 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
                     item=new JSONObject(item.toString());
                     item.put("size",hintedLength(documentId));
                 }
-                addDocument(rows,item,p);
+                if(isExactId(documentId)){
+                    // A metadata-only query is not proof of the selected bytes.
+                    // Keep the requested identity and omit path-only digest hints.
+                    item.put("isdir",0);item.remove("md5");item.remove("fs_id");
+                    addDocument(rows,item,p,documentId);
+                }else addDocument(rows,item,p);
             }
             return rows;
         }catch(Exception ex){throw unavailable(ex);}
@@ -567,6 +613,7 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
     }
     @Override public boolean isChildDocument(String parentDocumentId, String documentId) {
         try {
+            if(isExactId(parentDocumentId))return false;
             String parent = path(parentDocumentId), child = path(documentId);
             if(isContinuation(documentId))
                 return parent.equals(child)&&firstPage(documentId)>firstPage(parentDocumentId);
@@ -716,10 +763,11 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
         if (!"r".equals(mode)) throw new java.io.FileNotFoundException("Cloud provider is read-only");
         try {
             if(isContinuation(documentId))throw new IOException("Cannot open a pagination folder as a file");
-            String cloudPath=path(documentId);
+            final ExactId exact=isExactId(documentId)?exactId(documentId):null;
+            String cloudPath=exact==null?path(documentId):exact.path;
             final String scope=client.metadataScope();
             client.requireRangeScope(scope);
-            long size=hintedLength(documentId);
+            long size=exact==null?hintedLength(documentId):exact.size;
             if(size<0){
                 JSONObject details=client.fileDetails(cloudPath,scope);
                 if(details.optInt("isdir",0)!=0)throw new IOException("Cannot open a cloud folder");
@@ -750,7 +798,8 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
                             if(offset<0||request<0)throw new IOException("Invalid cloud range");
                             if(request==0||offset>=fileSize)return 0;
                             if(file==null){
-                                FgTeraboxClient.PinnedFile pinned=client.pinRangeFile(cloudPath,scope,fileSize);
+                                FgTeraboxClient.PinnedFile pinned=client.pinRangeFile(
+                                    cloudPath,scope,fileSize,exact==null?null:exact.md5);
                                 ActiveRange active=retain(scope,pinned);
                                 identity=active.identity;file=active.file;
                             }
