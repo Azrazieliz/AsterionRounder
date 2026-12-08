@@ -587,6 +587,11 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
             }
             if(size<0)throw new IOException("TeraBox did not supply a valid file length");
             final long fileSize=size;
+            final String lowerPath=cloudPath.toLowerCase(java.util.Locale.ROOT);
+            final boolean archive=lowerPath.endsWith(".zip")||lowerPath.endsWith(".zipmod")||
+                lowerPath.endsWith(".cbz")||lowerPath.endsWith(".epub");
+            final boolean kkCard=lowerPath.startsWith("/apps/koikatsu/koikatsu cards/")&&
+                lowerPath.endsWith(".png");
             StorageManager storage = (StorageManager)getContext().getSystemService(Context.STORAGE_SERVICE);
             return storage.openProxyFileDescriptor(ParcelFileDescriptor.MODE_READ_ONLY,
                 new ProxyFileDescriptorCallback() {
@@ -606,13 +611,15 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
                                 if (block == null || position < blockOffset ||
                                     position >= blockOffset + block.length) {
                                     boolean sequential=block!=null&&position==blockOffset+block.length;
-                                    boolean archive=cloudPath.toLowerCase(java.util.Locale.ROOT)
-                                        .matches(".*\\.(zip|zipmod|cbz|epub)$");
-                                    // The buffer belongs to this active FD only. Grow on
-                                    // sequential archive reads, never on a random seek.
+                                    // PNG header/preview work keeps the ordinary small
+                                    // window. Only contiguous data reads on the same
+                                    // active KK card FD grow toward its request bound.
                                     int initial=archive?1024*1024:512*1024;
-                                    int window=archive&&sequential?
-                                        Math.min(8*1024*1024,Math.max(initial,block.length*2)):initial;
+                                    int window=initial;
+                                    if(archive&&sequential)
+                                        window=Math.min(8*1024*1024,Math.max(initial,block.length*2));
+                                    else if(kkCard&&sequential)
+                                        window=Math.min(2*1024*1024,Math.max(initial,block.length*2));
                                     int fetch=(int)Math.min((long)window,fileSize-position);
                                     byte[] next=client.readRange(cloudPath,position,fetch);
                                     if(next==null||next.length<=0||next.length>fetch)throw new IOException("Incomplete cloud range");
