@@ -680,6 +680,8 @@ public final class FgTeraboxClient {
         final long size;
         private Link link;
         private String strongTag;
+        private Link resolvedFor;
+        private URL resolvedRangeUrl;
         PinnedFile(String path,String scope,long size,Link link){
             this.path=path;this.scope=scope;this.size=size;this.link=link;
             revision=link.revision;
@@ -688,6 +690,17 @@ public final class FgTeraboxClient {
             return readRange(path,offset,requested,scope,this);
         }
         private synchronized String strongTag(){return strongTag;}
+        private synchronized URL startingRangeUrl(Link forLink)throws IOException{
+            return resolvedFor==forLink&&resolvedRangeUrl!=null?resolvedRangeUrl:new URL(forLink.url);
+        }
+        private synchronized void recordRangeUrl(Link forLink,URL verifiedUrl){
+            if(link==forLink&&"https".equalsIgnoreCase(verifiedUrl.getProtocol())){
+                resolvedFor=forLink;resolvedRangeUrl=verifiedUrl;
+            }
+        }
+        private synchronized void forgetRangeUrl(Link forLink){
+            if(resolvedFor==forLink){resolvedFor=null;resolvedRangeUrl=null;}
+        }
         private synchronized void acceptTag(String header) throws IOException {
             String tag=header==null?"":header.trim();
             boolean strong=tag.length()>=2&&tag.length()<=256&&tag.startsWith("\"")&&tag.endsWith("\"");
@@ -702,6 +715,7 @@ public final class FgTeraboxClient {
                 Link next=scopedLink(path,scope,rejected);
                 if(next.size!=size||!revision.equals(next.revision))
                     throw new IOException("TeraBox file changed; reopen the selected revision");
+                forgetRangeUrl(link);
                 link=next;
             }
             return link;
@@ -814,7 +828,7 @@ public final class FgTeraboxClient {
         IOException retryFailure=null;
         for(int attempt=0;attempt<2;attempt++){
             Link current=pinned==null?scopedLink(safe,scope,rejected):pinned.current(rejected);
-            URL url=new URL(current.url);
+            URL url=pinned==null?new URL(current.url):pinned.startingRangeUrl(current);
             for(int redirect=0;redirect<7;redirect++){
                 if(!"https".equalsIgnoreCase(url.getProtocol()))
                     throw new IOException("Insecure TeraBox range redirect");
@@ -832,6 +846,7 @@ public final class FgTeraboxClient {
                    host.equals("dubox.com")||host.endsWith(".dubox.com")||
                    host.equals("freeterabox.com")||host.endsWith(".freeterabox.com"))
                     c.setRequestProperty("Cookie",rangeCookie(scope));
+                boolean fullyConsumed=false;
                 try{
                     int status=c.getResponseCode();
                     if(status>=300&&status<400){
@@ -841,12 +856,14 @@ public final class FgTeraboxClient {
                         continue;
                     }
                     if((status==403||status==401)&&attempt==0){
+                        if(pinned!=null)pinned.forgetRangeUrl(current);
                         rejected=current;
                         break;
                     }
                     if(status!=206 && !(status==200&&offset==0)){
                         IOException statusFailure=new IOException("TeraBox range unsupported (HTTP "+status+")");
                         if(attempt==0&&(status==502||status==503||status==504)){
+                            if(pinned!=null)pinned.forgetRangeUrl(current);
                             retryFailure=statusFailure;
                             break;
                         }
@@ -876,14 +893,21 @@ public final class FgTeraboxClient {
                             read+=n;
                         }
                         requireRangeScope(scope);
-                        if(pinned!=null)pinned.acceptTag(c.getHeaderField("ETag"));
+                        if(pinned!=null){
+                            pinned.acceptTag(c.getHeaderField("ETag"));
+                            pinned.recordRangeUrl(current,url);
+                        }
+                        // Android may pool a fully consumed response. Never
+                        // pool a redirect/error or an unverified/truncated body.
+                        fullyConsumed=status==206&&c.getContentLengthLong()==expected;
                         return bytes;
                     }
                 }catch(SocketTimeoutException|SocketException transientFailure){
                     if(attempt!=0)throw transientFailure;
+                    if(pinned!=null)pinned.forgetRangeUrl(current);
                     retryFailure=transientFailure;
                     break;
-                }finally{c.disconnect();}
+                }finally{if(!fullyConsumed)c.disconnect();}
             }
         }
         if(retryFailure!=null)throw retryFailure;
