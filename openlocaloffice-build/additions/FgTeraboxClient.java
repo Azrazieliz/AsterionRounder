@@ -90,6 +90,7 @@ public final class FgTeraboxClient {
             byte[] ciphertext=cipher.doFinal(token.getBytes(StandardCharsets.UTF_8));
             fgWriteJsToken="";fgWriteJsTokenTime=0L;
             synchronized(hotPages){hotPages.clear();}
+            linkCache.clear();thumbUrls.clear();
             prefs.edit().putString("preview_scope",java.util.UUID.randomUUID().toString())
                 .putString("ndus",Base64.encodeToString(ciphertext,Base64.NO_WRAP))
                 .putString("iv",Base64.encodeToString(cipher.getIV(),Base64.NO_WRAP))
@@ -585,9 +586,11 @@ public final class FgTeraboxClient {
         return details;
     }
     private static final class Link {
-        final String url;
-        final long timestamp;
-        Link(String url,long timestamp){this.url=url;this.timestamp=timestamp;}
+        final String url, revision;
+        final long size, timestamp;
+        Link(String url,String revision,long size,long timestamp){
+            this.url=url;this.revision=revision;this.size=size;this.timestamp=timestamp;
+        }
     }
     private final Map<String,Link> linkCache=Collections.synchronizedMap(
         new LinkedHashMap<String,Link>(64,0.75f,true){
@@ -595,16 +598,75 @@ public final class FgTeraboxClient {
                 return size()>128;
             }
         });
-    private String liveLink(String path) throws Exception{
-        path=safePath(path);
-        Link cached=linkCache.get(path);
-        long now=android.os.SystemClock.elapsedRealtime();
-        if(cached!=null&&now-cached.timestamp<180000)return cached.url;
-        String link=fileDetails(path).optString("dlink","");
-        if(!link.startsWith("https://"))
-            throw new IOException("TeraBox has not supplied an HTTPS file stream");
-        linkCache.put(path,new Link(link,now));
-        return link;
+    private final Object[] linkLocks=new Object[32];
+    { for(int i=0;i<linkLocks.length;i++)linkLocks[i]=new Object(); }
+    void requireRangeScope(String scope) throws IOException {
+        if(scope==null||scope.isEmpty()||!scope.equals(metadataScope()))
+            throw new IOException("TeraBox account changed or disconnected");
+    }
+    private String rangeCookie(String scope) throws Exception {
+        requireRangeScope(scope);
+        String value=cookie();
+        requireRangeScope(scope);
+        return value;
+    }
+    private static String linkKey(String scope,String path){return scope+"\n"+path;}
+    private Link scopedLink(String safe,String scope,Link rejected) throws Exception {
+        requireRangeScope(scope);
+        String cacheKey=linkKey(scope,safe);
+        Object lock=linkLocks[(cacheKey.hashCode()&Integer.MAX_VALUE)%linkLocks.length];
+        synchronized(lock){
+            requireRangeScope(scope);
+            Link cached=linkCache.get(cacheKey);
+            long now=android.os.SystemClock.elapsedRealtime();
+            if(cached!=null&&cached!=rejected&&now-cached.timestamp<180000)return cached;
+            JSONObject details=fileDetails(safe);
+            requireRangeScope(scope);
+            String link=details.optString("dlink","");
+            if(!link.startsWith("https://")||details.optInt("isdir",0)!=0)
+                throw new IOException("TeraBox has not supplied an HTTPS file stream");
+            long size=details.optLong("size",-1);
+            String digest=details.optString("md5","").toLowerCase(Locale.ROOT);
+            String fsid=details.optString("fs_id","");
+            long modified=details.optLong("server_mtime",details.optLong("mtime",-1));
+            String revision=digest.matches("[0-9a-f]{32}")?"md5:"+digest:
+                fsid.matches("[0-9]+")&&modified>0?"item:"+fsid+":"+modified:"";
+            Link fresh=new Link(link,revision,size,android.os.SystemClock.elapsedRealtime());
+            linkCache.put(cacheKey,fresh);
+            return fresh;
+        }
+    }
+    /** Snapshot of one active proxy descriptor. On CDN expiry renew only
+     * against the same account, size and advertised content revision. */
+    final class PinnedFile {
+        final String path,scope,revision;
+        final long size;
+        private Link link;
+        PinnedFile(String path,String scope,long size,Link link){
+            this.path=path;this.scope=scope;this.size=size;this.link=link;
+            revision=link.revision;
+        }
+        byte[] read(long offset,int requested) throws Exception {
+            return readRange(path,offset,requested,scope,this);
+        }
+        private synchronized Link current(Link rejected) throws Exception {
+            requireRangeScope(scope);
+            if(rejected!=null&&link==rejected){
+                if(revision.isEmpty())throw new IOException("Cannot renew an unversioned TeraBox stream");
+                Link next=scopedLink(path,scope,rejected);
+                if(next.size!=size||!revision.equals(next.revision))
+                    throw new IOException("TeraBox file changed; reopen the selected revision");
+                link=next;
+            }
+            return link;
+        }
+    }
+    PinnedFile pinRangeFile(String path,String scope,long expectedSize) throws Exception {
+        String safe=safePath(path);
+        Link link=scopedLink(safe,scope,null);
+        if(link.size<0||expectedSize<0||link.size!=expectedSize)
+            throw new IOException("TeraBox file size no longer matches the document");
+        return new PinnedFile(safe,scope,expectedSize,link);
     }
     /**
      * Open a single persistent HTTPS byte-range response for sequential media
@@ -615,8 +677,11 @@ public final class FgTeraboxClient {
     public InputStream openRangeStream(String path,long offset) throws Exception {
         if(offset<0)throw new IllegalArgumentException("Negative media offset");
         String safe=safePath(path);
+        final String scope=metadataScope();
+        Link rejected=null;
         for(int attempt=0;attempt<2;attempt++){
-            URL url=new URL(liveLink(safe));
+            Link current=scopedLink(safe,scope,rejected);
+            URL url=new URL(current.url);
             for(int redirect=0;redirect<7;redirect++){
                 if(!"https".equalsIgnoreCase(url.getProtocol()))
                     throw new IOException("Insecure TeraBox media redirect");
@@ -633,7 +698,7 @@ public final class FgTeraboxClient {
                 if(host.equals("terabox.com")||host.endsWith(".terabox.com")||
                    host.equals("dubox.com")||host.endsWith(".dubox.com")||
                    host.equals("freeterabox.com")||host.endsWith(".freeterabox.com"))
-                    c.setRequestProperty("Cookie",cookie());
+                    c.setRequestProperty("Cookie",rangeCookie(scope));
                 try{
                     int status=c.getResponseCode();
                     if(status>=300&&status<400){
@@ -645,7 +710,7 @@ public final class FgTeraboxClient {
                         continue;
                     }
                     if((status==401||status==403)&&attempt==0){
-                        synchronized(linkCache){linkCache.remove(safe);}
+                        rejected=current;
                         c.disconnect();
                         break;
                     }
@@ -658,7 +723,14 @@ public final class FgTeraboxClient {
                     }
                     final InputStream response=c.getInputStream();
                     final HttpURLConnection live=c;
+                    requireRangeScope(scope);
                     return new FilterInputStream(response){
+                        @Override public int read() throws IOException{
+                            requireRangeScope(scope);return super.read();
+                        }
+                        @Override public int read(byte[] bytes,int offset,int length) throws IOException{
+                            requireRangeScope(scope);return super.read(bytes,offset,length);
+                        }
                         @Override public void close() throws IOException {
                             try{super.close();}finally{live.disconnect();}
                         }
@@ -674,12 +746,20 @@ public final class FgTeraboxClient {
      * nonzero offsets. This is the random-access contract used by Android's
      * DocumentsProvider for PDF, ZIP64, video and image decoders.
      */
+    private static final java.util.regex.Pattern BYTE_RANGE=java.util.regex.Pattern
+        .compile("bytes ([0-9]+)-([0-9]+)/([0-9]+|\\*)");
     public byte[] readRange(String path,long offset,int requested) throws Exception{
+        return readRange(safePath(path),offset,requested,metadataScope(),null);
+    }
+    private byte[] readRange(String safe,long offset,int requested,String scope,PinnedFile pinned) throws Exception {
         if(offset<0||requested<1||requested>8*1024*1024)
             throw new IllegalArgumentException("Invalid byte range");
-        String safe=safePath(path);
+        final long last=Math.addExact(offset,requested-1L);
+        if(pinned!=null&&last>=pinned.size)throw new IOException("TeraBox range exceeds pinned length");
+        Link rejected=null;
         for(int attempt=0;attempt<2;attempt++){
-            URL url=new URL(liveLink(safe));
+            Link current=pinned==null?scopedLink(safe,scope,rejected):pinned.current(rejected);
+            URL url=new URL(current.url);
             for(int redirect=0;redirect<7;redirect++){
                 if(!"https".equalsIgnoreCase(url.getProtocol()))
                     throw new IOException("Insecure TeraBox range redirect");
@@ -688,13 +768,13 @@ public final class FgTeraboxClient {
                 c.setConnectTimeout(9000);c.setReadTimeout(30000);
                 c.setRequestProperty("User-Agent","Mozilla/5.0 (Linux; Android) AppleWebKit/537.36");
                 c.setRequestProperty("Referer","https://www.terabox.com/");
-                c.setRequestProperty("Range","bytes="+offset+"-"+(offset+requested-1));
+                c.setRequestProperty("Range","bytes="+offset+"-"+last);
                 c.setRequestProperty("Accept-Encoding","identity");
                 String host=url.getHost().toLowerCase(Locale.ROOT);
                 if(host.equals("terabox.com")||host.endsWith(".terabox.com")||
                    host.equals("dubox.com")||host.endsWith(".dubox.com")||
                    host.equals("freeterabox.com")||host.endsWith(".freeterabox.com"))
-                    c.setRequestProperty("Cookie",cookie());
+                    c.setRequestProperty("Cookie",rangeCookie(scope));
                 try{
                     int status=c.getResponseCode();
                     if(status>=300&&status<400){
@@ -704,33 +784,36 @@ public final class FgTeraboxClient {
                         continue;
                     }
                     if((status==403||status==401)&&attempt==0){
-                        linkCache.remove(safe);
+                        rejected=current;
                         break;
                     }
                     if(status!=206 && !(status==200&&offset==0))
                         throw new IOException("TeraBox range unsupported (HTTP "+status+")");
+                    if(pinned!=null&&status!=206&&
+                        (offset!=0||requested!=pinned.size||c.getContentLengthLong()!=pinned.size))
+                        throw new IOException("TeraBox ignored a pinned byte range");
                     int expected=requested;
                     if(status==206){
                         String range=c.getHeaderField("Content-Range");
-                        java.util.regex.Matcher identity=java.util.regex.Pattern
-                            .compile("bytes ([0-9]+)-([0-9]+)/([0-9]+|\\*)")
-                            .matcher(range==null?"":range);
-                        if(!identity.matches()||Long.parseLong(identity.group(1))!=offset||
-                           Long.parseLong(identity.group(2))<offset||
-                           Long.parseLong(identity.group(2))>Math.addExact(offset,requested-1L))
+                        java.util.regex.Matcher identity=BYTE_RANGE.matcher(range==null?"":range);
+                        if(!identity.matches())throw new IOException("Missing TeraBox byte-range identity");
+                        long start=Long.parseLong(identity.group(1)),end=Long.parseLong(identity.group(2));
+                        long total="*".equals(identity.group(3))?-1:Long.parseLong(identity.group(3));
+                        if(start!=offset||end<offset||end>last||(total>=0&&end>=total)||
+                            (pinned!=null&&total!=pinned.size))
                             throw new IOException("TeraBox returned an incorrect byte range");
-                        expected=(int)(Long.parseLong(identity.group(2))-offset+1);
+                        expected=(int)(end-offset+1);
                     }
-                    try(InputStream in=c.getInputStream();
-                        ByteArrayOutputStream bytes=new ByteArrayOutputStream(requested)){
-                        byte[] buffer=new byte[32768];
-                        while(bytes.size()<expected){
-                            int n=in.read(buffer,0,Math.min(buffer.length,expected-bytes.size()));
-                            if(n<0)break;
-                            if(n>0)bytes.write(buffer,0,n);
+                    try(InputStream in=c.getInputStream()){
+                        byte[] bytes=new byte[expected];
+                        int read=0;
+                        while(read<expected){
+                            int n=in.read(bytes,read,expected-read);
+                            if(n<=0)throw new IOException("Incomplete TeraBox byte range");
+                            read+=n;
                         }
-                        if(bytes.size()!=expected)throw new IOException("Incomplete TeraBox byte range");
-                        return bytes.toByteArray();
+                        requireRangeScope(scope);
+                        return bytes;
                     }
                 }finally{c.disconnect();}
             }
@@ -738,8 +821,8 @@ public final class FgTeraboxClient {
         throw new IOException("TeraBox access denied or too many redirects");
     }
     public InputStream open(String path) throws Exception{
-        String link=liveLink(path);
-        URL url=new URL(link);
+        final String scope=metadataScope();
+        URL url=new URL(scopedLink(safePath(path),scope,null).url);
         for(int redirect=0;redirect<7;redirect++){
             if(!"https".equalsIgnoreCase(url.getProtocol()))
                 throw new IOException("Insecure cloud file redirect blocked");
@@ -754,7 +837,7 @@ public final class FgTeraboxClient {
             if(host.equals("terabox.com")||host.endsWith(".terabox.com")||
                host.equals("dubox.com")||host.endsWith(".dubox.com")||
                    host.equals("freeterabox.com")||host.endsWith(".freeterabox.com")){
-                stream.setRequestProperty("Cookie",cookie());
+                stream.setRequestProperty("Cookie",rangeCookie(scope));
             }
             try{
                 int code=stream.getResponseCode();
@@ -768,7 +851,14 @@ public final class FgTeraboxClient {
                 if(code<200||code>=300)throw new IOException("Cloud download HTTP "+code);
                 InputStream raw=stream.getInputStream();
                 final HttpURLConnection connected=stream;
+                requireRangeScope(scope);
                 return new FilterInputStream(raw){
+                    @Override public int read() throws IOException{
+                        requireRangeScope(scope);return super.read();
+                    }
+                    @Override public int read(byte[] bytes,int offset,int length) throws IOException{
+                        requireRangeScope(scope);return super.read(bytes,offset,length);
+                    }
                     @Override public void close() throws IOException{
                         try{super.close();}finally{connected.disconnect();}
                     }
