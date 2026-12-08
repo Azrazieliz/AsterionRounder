@@ -146,6 +146,10 @@ public final class FgTeraboxClient {
     }
     public static String mime(String path){return typeFor(path);}
     private JSONObject api(String endpoint,Map<String,String> args) throws Exception{
+        return api(endpoint,args,null);
+    }
+    private JSONObject api(String endpoint,Map<String,String> args,String scope) throws Exception{
+        String session=scope==null?cookie():rangeCookie(scope);
         Uri.Builder url=Uri.parse(API+endpoint).buildUpon();
         url.appendQueryParameter("app_id","250528")
             .appendQueryParameter("channel","dubox")
@@ -155,7 +159,8 @@ public final class FgTeraboxClient {
         HttpURLConnection connection=(HttpURLConnection)new URL(url.build().toString()).openConnection();
         connection.setConnectTimeout(8500);
         connection.setReadTimeout(35000);
-        connection.setRequestProperty("Cookie",cookie());
+        connection.setInstanceFollowRedirects(false);
+        connection.setRequestProperty("Cookie",session);
         connection.setRequestProperty("Referer",API+"/");
         connection.setRequestProperty("X-Requested-With","XMLHttpRequest");
         connection.setRequestProperty("Accept","application/json, text/plain, */*");
@@ -175,6 +180,7 @@ public final class FgTeraboxClient {
                 int error=json.optInt("errno",0);
                 if(error!=0)throw new IOException("TeraBox error code "+error+
                     (error==2?" (session may have expired)":""));
+                if(scope!=null)requireRangeScope(scope);
                 return json;
             }
         }finally{connection.disconnect();}
@@ -491,12 +497,15 @@ public final class FgTeraboxClient {
         return rows;
     }
     public JSONArray listPage(String path,int page) throws Exception{
+        return listPage(path,page,metadataScope());
+    }
+    JSONArray listPage(String path,int page,String scope) throws Exception{
         if(page<1||page>100000)throw new IllegalArgumentException("Page out of range");
         Map<String,String> args=new LinkedHashMap<>();
         args.put("dir",safePath(path));args.put("page",Integer.toString(page));
         args.put("num",Integer.toString(PAGE));
         args.put("web","1");
-        JSONObject result=api("/api/list",args);
+        JSONObject result=api("/api/list",args,scope);
         JSONArray rows=result.optJSONArray("list");
         if(rows==null)throw new IOException("TeraBox did not return a file list");
         for(int i=0;i<rows.length();i++){
@@ -507,7 +516,7 @@ public final class FgTeraboxClient {
             String url=thumbs.optString("url3",thumbs.optString("url2",""));
             String cloudPath=item.optString("path","");
             if(!cloudPath.isEmpty()&&(url.startsWith("https://")||
-                url.startsWith("http://")))thumbUrls.put(cloudPath,url);
+                url.startsWith("http://")))thumbUrls.put(scope+"\n"+cloudPath,url);
         }
         return rows;
     }
@@ -574,11 +583,14 @@ public final class FgTeraboxClient {
     }
 
     public JSONObject fileDetails(String path) throws Exception{
+        return fileDetails(path,null);
+    }
+    JSONObject fileDetails(String path,String scope) throws Exception{
         JSONArray names=new JSONArray();names.put(safePath(path));
         Map<String,String> args=new LinkedHashMap<>();
         args.put("target",names.toString());args.put("dlink","1");
         args.put("origin","dlna");
-        JSONObject result=api("/api/filemetas",args);
+        JSONObject result=api("/api/filemetas",args,scope);
         JSONArray info=result.optJSONArray("info");
         if(info==null||info.length()<1)throw new IOException("TeraBox file metadata unavailable");
         JSONObject details=info.getJSONObject(0);
@@ -620,7 +632,7 @@ public final class FgTeraboxClient {
             Link cached=linkCache.get(cacheKey);
             long now=android.os.SystemClock.elapsedRealtime();
             if(cached!=null&&cached!=rejected&&now-cached.timestamp<180000)return cached;
-            JSONObject details=fileDetails(safe);
+            JSONObject details=fileDetails(safe,scope);
             requireRangeScope(scope);
             String link=details.optString("dlink","");
             if(!link.startsWith("https://")||details.optInt("isdir",0)!=0)
@@ -642,12 +654,21 @@ public final class FgTeraboxClient {
         final String path,scope,revision;
         final long size;
         private Link link;
+        private String strongTag;
         PinnedFile(String path,String scope,long size,Link link){
             this.path=path;this.scope=scope;this.size=size;this.link=link;
             revision=link.revision;
         }
         byte[] read(long offset,int requested) throws Exception {
             return readRange(path,offset,requested,scope,this);
+        }
+        private synchronized String strongTag(){return strongTag;}
+        private synchronized void acceptTag(String header) throws IOException {
+            String tag=header==null?"":header.trim();
+            boolean strong=tag.length()>=2&&tag.length()<=256&&tag.startsWith("\"")&&tag.endsWith("\"");
+            if(strongTag!=null&&(!strong||!strongTag.equals(tag)))
+                throw new IOException("TeraBox response revision changed");
+            if(strong&&strongTag==null)strongTag=tag;
         }
         private synchronized Link current(Link rejected) throws Exception {
             requireRangeScope(scope);
@@ -770,6 +791,8 @@ public final class FgTeraboxClient {
                 c.setRequestProperty("Referer","https://www.terabox.com/");
                 c.setRequestProperty("Range","bytes="+offset+"-"+last);
                 c.setRequestProperty("Accept-Encoding","identity");
+                String etag=pinned==null?null:pinned.strongTag();
+                if(etag!=null)c.setRequestProperty("If-Match",etag);
                 String host=url.getHost().toLowerCase(Locale.ROOT);
                 if(host.equals("terabox.com")||host.endsWith(".terabox.com")||
                    host.equals("dubox.com")||host.endsWith(".dubox.com")||
@@ -813,6 +836,7 @@ public final class FgTeraboxClient {
                             read+=n;
                         }
                         requireRangeScope(scope);
+                        if(pinned!=null)pinned.acceptTag(c.getHeaderField("ETag"));
                         return bytes;
                     }
                 }finally{c.disconnect();}
@@ -943,7 +967,7 @@ public final class FgTeraboxClient {
             cached.setLastModified(System.currentTimeMillis());
             return new FileInputStream(cached);
         }
-        String thumb=thumbUrls.get(safe);
+        String thumb=thumbUrls.get(metadataScope()+"\n"+safe);
         if((thumb==null||thumb.isEmpty())&&folder!=null&&page>0){
             // Most pages are already on disk. Even an expired page costs
             // one metadata request for ~100 files rather than one per image.
