@@ -505,7 +505,7 @@ public final class FgTeraboxClient {
         args.put("dir",safePath(path));args.put("page",Integer.toString(page));
         args.put("num",Integer.toString(PAGE));
         args.put("web","1");
-        JSONObject result=api("/api/list",args,scope);
+        JSONObject result=api("/api/list",args,scope.isEmpty()?null:scope);
         JSONArray rows=result.optJSONArray("list");
         if(rows==null)throw new IOException("TeraBox did not return a file list");
         for(int i=0;i<rows.length();i++){
@@ -559,13 +559,14 @@ public final class FgTeraboxClient {
                     String url=thumbs.optString("url3",thumbs.optString("url2",""));
                     String path=item.optString("path","");
                     if(!path.isEmpty()&&url.startsWith("https://"))
-                        thumbUrls.put(path,url);
+                        thumbUrls.put(scope+"\n"+path,url);
                 }
                 cacheHotPage(hotKey,rows);
                 return rows;
             }catch(Exception invalid){saved.delete();}
         }
-        JSONArray latest=listPage(folder,page);
+        JSONArray latest=listPage(folder,page,scope);
+        requireRangeScope(scope);
         cacheHotPage(hotKey,latest);
         byte[] bytes=latest.toString().getBytes(StandardCharsets.UTF_8);
         if(bytes.length<=1024*1024){
@@ -937,7 +938,8 @@ public final class FgTeraboxClient {
      */
     public InputStream openThumbnail(String path,String folder,int page) throws Exception{
         final String safe=safePath(path);
-        String scope=prefs.getString("preview_scope","v1");
+        final String sourceScope=metadataScope();
+        String scope=sourceScope.isEmpty()?"v1":sourceScope;
         File dir=coverDir();
         String key=cacheId(scope+":"+safe);
         File shard=new File(dir,key.substring(0,2));
@@ -967,14 +969,14 @@ public final class FgTeraboxClient {
             cached.setLastModified(System.currentTimeMillis());
             return new FileInputStream(cached);
         }
-        String thumb=thumbUrls.get(metadataScope()+"\n"+safe);
+        String thumb=thumbUrls.get(sourceScope+"\n"+safe);
         if((thumb==null||thumb.isEmpty())&&folder!=null&&page>0){
             // Most pages are already on disk. Even an expired page costs
             // one metadata request for ~100 files rather than one per image.
             try{listPageCached(folder,page);}catch(Exception metadataError){
                 android.util.Log.d("FG_TERA","Thumbnail page refresh unavailable");
             }
-            thumb=thumbUrls.get(safe);
+            thumb=thumbUrls.get(sourceScope+"\n"+safe);
         }
         if(thumb==null||thumb.isEmpty()){
             JSONObject details=fileDetails(safe);
