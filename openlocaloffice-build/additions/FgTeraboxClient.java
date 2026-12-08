@@ -624,6 +624,35 @@ public final class FgTeraboxClient {
         return value;
     }
     private static String linkKey(String scope,String path){return scope+"\n"+path;}
+    private static String rangeRevision(JSONObject details){
+        String digest=details.optString("md5","").toLowerCase(Locale.ROOT);
+        String fsid=details.optString("fs_id","");
+        long modified=details.optLong("server_mtime",details.optLong("mtime",-1));
+        return digest.matches("[0-9a-f]{32}")?"md5:"+digest:
+            fsid.matches("[0-9]+")&&modified>0?"item:"+fsid+":"+modified:"";
+    }
+    void noteFreshRangeMetadata(String scope,JSONArray rows) throws IOException {
+        requireRangeScope(scope);
+        synchronized(linkCache){
+            for(int i=0;i<rows.length();i++){
+                JSONObject row=rows.optJSONObject(i);
+                if(row==null||row.optInt("isdir",1)!=0)continue;
+                String key=linkKey(scope,row.optString("path",""));
+                Link known=linkCache.get(key);
+                if(known==null)continue;
+                long size=row.optLong("size",-1);
+                String revision=rangeRevision(row);
+                // Invalidate only on a demonstrated change; missing fields
+                // in one provider listing are not a new content identity.
+                if((size>=0&&known.size!=size)||
+                   (!revision.isEmpty()&&!known.revision.isEmpty()&&
+                    revision.substring(0,revision.indexOf(':')).equals(
+                        known.revision.substring(0,known.revision.indexOf(':')))&&
+                    !revision.equals(known.revision)))
+                    linkCache.remove(key);
+            }
+        }
+    }
     private Link scopedLink(String safe,String scope,Link rejected) throws Exception {
         requireRangeScope(scope);
         String cacheKey=linkKey(scope,safe);
@@ -639,12 +668,7 @@ public final class FgTeraboxClient {
             if(!link.startsWith("https://")||details.optInt("isdir",0)!=0)
                 throw new IOException("TeraBox has not supplied an HTTPS file stream");
             long size=details.optLong("size",-1);
-            String digest=details.optString("md5","").toLowerCase(Locale.ROOT);
-            String fsid=details.optString("fs_id","");
-            long modified=details.optLong("server_mtime",details.optLong("mtime",-1));
-            String revision=digest.matches("[0-9a-f]{32}")?"md5:"+digest:
-                fsid.matches("[0-9]+")&&modified>0?"item:"+fsid+":"+modified:"";
-            Link fresh=new Link(link,revision,size,android.os.SystemClock.elapsedRealtime());
+            Link fresh=new Link(link,rangeRevision(details),size,android.os.SystemClock.elapsedRealtime());
             linkCache.put(cacheKey,fresh);
             return fresh;
         }
