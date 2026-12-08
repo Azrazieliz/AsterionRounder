@@ -102,10 +102,16 @@ assert.match(pages,/queryChildDocuments\(String documentId,String\[\] projection
   'Cloud metadata must support bounded paged SAF queries for 100K+ files');
 assert.match(pages,/PAGE_OFFSET="asterion.page.offset"/,
   'Bulk catalog must be accessible to other Asterion apps using a granted tree');
-assert.match(pages,/terabox-metadata-v1/,
-  'Metadata index must survive process restarts');
-assert.match(pages,/JSONArray cloud=client\.listPageCached\(folder,page\)/,
-  'AsterionCore must reuse Rounder native TeraBox metadata cache');
+assert.match(pages,/getFilesDir\(\),"terabox-metadata-v2"/,
+  'Account-scoped provider metadata must persist across process restarts');
+assert.match(pages,/scope\+"\|"\+folder\+"\|"\+page/,
+  'Metadata must not be shared across provider accounts');
+assert.match(pages,/JSONArray cloud=client\.listPage\(folder,page\)/,
+  'Expired provider pages must be renewed from the source');
+assert.match(pages,/if\(cached==null\|\|stale\)\{queuePage\(folder,page,key,cache\)/,
+  'Warm provider pages must not cause another upstream refresh');
+assert.match(pages,/android\.system\.Os\.rename\(temp\.getAbsolutePath\(\),file\.getAbsolutePath\(\)\)/,
+  'Fresh metadata must replace the last valid page atomically');
 assert.match(pages,/result\.putBoolean\("asterion.page.ready",ready\)/,
   'All available indexed metadata pages must be usable during refresh');
 assert.match(pages,/limit!=4\*INDEX_PAGE_SIZE/,
