@@ -803,6 +803,7 @@ public final class FgTeraboxClient {
         final long last=Math.addExact(offset,requested-1L);
         if(pinned!=null&&last>=pinned.size)throw new IOException("TeraBox range exceeds pinned length");
         Link rejected=null;
+        IOException retryFailure=null;
         for(int attempt=0;attempt<2;attempt++){
             Link current=pinned==null?scopedLink(safe,scope,rejected):pinned.current(rejected);
             URL url=new URL(current.url);
@@ -835,8 +836,14 @@ public final class FgTeraboxClient {
                         rejected=current;
                         break;
                     }
-                    if(status!=206 && !(status==200&&offset==0))
-                        throw new IOException("TeraBox range unsupported (HTTP "+status+")");
+                    if(status!=206 && !(status==200&&offset==0)){
+                        IOException statusFailure=new IOException("TeraBox range unsupported (HTTP "+status+")");
+                        if(attempt==0&&(status==502||status==503||status==504)){
+                            retryFailure=statusFailure;
+                            break;
+                        }
+                        throw statusFailure;
+                    }
                     if(pinned!=null&&status!=206&&
                         (offset!=0||requested!=pinned.size||c.getContentLengthLong()!=pinned.size))
                         throw new IOException("TeraBox ignored a pinned byte range");
@@ -864,9 +871,14 @@ public final class FgTeraboxClient {
                         if(pinned!=null)pinned.acceptTag(c.getHeaderField("ETag"));
                         return bytes;
                     }
+                }catch(SocketTimeoutException|SocketException transientFailure){
+                    if(attempt!=0)throw transientFailure;
+                    retryFailure=transientFailure;
+                    break;
                 }finally{c.disconnect();}
             }
         }
+        if(retryFailure!=null)throw retryFailure;
         throw new IOException("TeraBox access denied or too many redirects");
     }
     public InputStream open(String path) throws Exception{
