@@ -449,8 +449,9 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
                     kept.put("fs_id",item.optString("fs_id",""));
                     minimal.put(kept);
                 }
-                // Refresh the age of an unchanged metadata page without rewriting it.
-                client.requireRangeScope(scope);
+                // Only a completely validated live page may invalidate
+                // stale links. A failed/incomplete listing has no such effect.
+                client.noteFreshRangeMetadata(scope,minimal);
                 JSONArray previous=readMetadataPage(file);
                 if(previous!=null&&previous.toString().equals(minimal.toString())&&file.setLastModified(System.currentTimeMillis())){
                     failedPages.remove(key);return;
