@@ -56,9 +56,33 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
         DocumentsContract.Document.COLUMN_LAST_MODIFIED, DocumentsContract.Document.COLUMN_FLAGS
     };
     private FgTeraboxClient client;
-    private final HandlerThread[] rangeWorkers=new HandlerThread[3];
-    private final java.util.concurrent.atomic.AtomicInteger nextRangeWorker=
-        new java.util.concurrent.atomic.AtomicInteger();
+    private final Handler[] rangeWorkers=new Handler[6];
+    private final int[] assignedRanges=new int[rangeWorkers.length];
+    private final Object rangeWorkerLock=new Object();
+    private static final int RANGE_LANE_WIDTH=3;
+
+    private final class RangeWorkerReservation {
+        final int index;
+        private final java.util.concurrent.atomic.AtomicBoolean returned=
+            new java.util.concurrent.atomic.AtomicBoolean();
+        RangeWorkerReservation(int index){this.index=index;}
+        Handler handler(){return rangeWorkers[index];}
+        void release(){
+            if(!returned.compareAndSet(false,true))return;
+            synchronized(rangeWorkerLock){assignedRanges[index]--;}
+        }
+    }
+
+    private RangeWorkerReservation reserveRangeWorker(boolean originalGame){
+        synchronized(rangeWorkerLock){
+            int base=originalGame?RANGE_LANE_WIDTH:0;
+            int least=base;
+            for(int i=base+1;i<base+RANGE_LANE_WIDTH;i++)
+                if(assignedRanges[i]<assignedRanges[least])least=i;
+            assignedRanges[least]++;
+            return new RangeWorkerReservation(least);
+        }
+    }
     private final ExecutorService listingWorker=Executors.newSingleThreadExecutor(r->{
         Thread t=new Thread(r,"asterion-saf-list");
         t.setDaemon(true);
@@ -255,8 +279,9 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
     @Override public boolean onCreate() {
         client = new FgTeraboxClient(getContext());
         for(int i=0;i<rangeWorkers.length;i++){
-            rangeWorkers[i]=new HandlerThread("asterion-terabox-range-"+i);
-            rangeWorkers[i].start();
+            HandlerThread worker=new HandlerThread("asterion-terabox-range-"+i);
+            worker.start();
+            rangeWorkers[i]=new Handler(worker.getLooper());
         }
         return true;
     }
@@ -785,6 +810,11 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
             final boolean kkCard=lowerPath.startsWith("/apps/koikatsu/koikatsu cards/")&&
                 lowerPath.endsWith(".png");
             StorageManager storage=(StorageManager)getContext().getSystemService(Context.STORAGE_SERVICE);
+            // A slow unrelated photo/video or document must not occupy
+            // the same handler as the original game's transition ranges.
+            // Both lanes stay small and every descriptor releases its slot.
+            final RangeWorkerReservation worker=reserveRangeWorker(lowerPath.startsWith("/apps/koikatsu/"));
+            try {
             return storage.openProxyFileDescriptor(ParcelFileDescriptor.MODE_READ_ONLY,
                 new ProxyFileDescriptorCallback() {
                     private long lastWindowEnd=-1;
@@ -836,9 +866,15 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
                         }
                     }
                     @Override public synchronized void onRelease(){
-                        released=true;release(identity);identity=null;file=null;
+                        if(released)return;
+                        released=true;
+                        try{release(identity);}
+                        finally{identity=null;file=null;worker.release();}
                     }
-                },new Handler(rangeWorkers[(nextRangeWorker.getAndIncrement()&Integer.MAX_VALUE)%rangeWorkers.length].getLooper()));
+                },worker.handler());
+            }catch(Exception failure){
+                worker.release();throw failure;
+            }
         }catch(Exception ex){throw unavailable(ex);}
     }
     private static java.io.FileNotFoundException unavailable(Exception exception) {
