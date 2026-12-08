@@ -707,11 +707,19 @@ public final class FgTeraboxClient {
             return link;
         }
     }
-    PinnedFile pinRangeFile(String path,String scope,long expectedSize) throws Exception {
+    PinnedFile pinRangeFile(String path,String scope,long expectedSize,String expectedMd5) throws Exception {
         String safe=safePath(path);
+        if(expectedMd5!=null&&!expectedMd5.matches("[0-9a-f]{32}"))
+            throw new IOException("Invalid indexed TeraBox digest");
+        String expectedRevision=expectedMd5==null?null:"md5:"+expectedMd5;
         Link link=scopedLink(safe,scope,null);
-        if(link.size<0||expectedSize<0||link.size!=expectedSize)
-            throw new IOException("TeraBox file size no longer matches the document");
+        // A current catalogue can legitimately be newer than a cached CDN
+        // link. Re-resolve once before refusing the exact-snapshot request.
+        if(expectedRevision!=null&&(link.size!=expectedSize||!expectedRevision.equals(link.revision)))
+            link=scopedLink(safe,scope,link);
+        if(link.size<0||expectedSize<0||link.size!=expectedSize||
+            (expectedRevision!=null&&!expectedRevision.equals(link.revision)))
+            throw new IOException("TeraBox file does not match the indexed identity");
         return new PinnedFile(safe,scope,expectedSize,link);
     }
     /**
