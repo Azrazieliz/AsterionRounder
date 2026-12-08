@@ -573,18 +573,139 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
             return FgTeraboxClient.mime(p);
         }catch(Exception ex){throw unavailable(ex);}
     }
+    // Temporary payload windows are shared by active consumers of the
+    // same account and revision only. Nothing here is written to storage.
+    private static final long RANGE_MEMORY_LIMIT=24L*1024*1024;
+    private static final int RANGE_WINDOW_LIMIT=64;
+    private final Object rangeLock=new Object();
+    private final Map<String,Integer> activeRangeIdentities=new HashMap<>();
+    private final LinkedHashMap<String,RangeWindow> rangeWindows=
+        new LinkedHashMap<>(24,0.75f,true);
+    private final ArrayList<RangeFlight> rangeFlights=new ArrayList<>();
+    private long rangeBytes;
+    private String windowScope="";
+    private static final class RangeWindow {
+        final String identity;
+        final long start;
+        final byte[] bytes;
+        RangeWindow(String identity,long start,byte[] bytes){
+            this.identity=identity;this.start=start;this.bytes=bytes;
+        }
+        boolean contains(long position){return position>=start&&position-start<bytes.length;}
+        long end(){return start+bytes.length;}
+    }
+    private static final class RangeFlight {
+        final String identity;
+        final long start,end;
+        final java.util.concurrent.FutureTask<RangeWindow> work;
+        RangeFlight(String identity,long start,int length,FgTeraboxClient.PinnedFile file){
+            this.identity=identity;this.start=start;this.end=start+length;
+            work=new java.util.concurrent.FutureTask<>(()->{
+                byte[] bytes=file.read(start,length);
+                if(bytes.length<=0||bytes.length>length)throw new IOException("Incomplete TeraBox range");
+                return new RangeWindow(identity,start,bytes);
+            });
+        }
+    }
+    private static String rangeKey(String identity,long start){return identity+"\n"+start;}
+    private String retain(String scope,FgTeraboxClient.PinnedFile file)throws IOException{
+        // If filemeta provided no certified revision, never share bytes
+        // with another opened descriptor (including same path and size).
+        String identity=scope+"\n"+file.path+"\n"+file.size+"\n"+
+            (file.revision.isEmpty()?"descriptor:"+java.util.UUID.randomUUID():file.revision);
+        synchronized(rangeLock){
+            client.requireRangeScope(scope);
+            if(!scope.equals(windowScope)){
+                rangeWindows.clear();rangeBytes=0;windowScope=scope;
+            }
+            Integer refs=activeRangeIdentities.get(identity);
+            activeRangeIdentities.put(identity,refs==null?1:refs+1);
+        }
+        return identity;
+    }
+    private void release(String identity){
+        if(identity==null)return;
+        synchronized(rangeLock){
+            Integer refs=activeRangeIdentities.get(identity);
+            if(refs==null)return;
+            if(refs>1){activeRangeIdentities.put(identity,refs-1);return;}
+            activeRangeIdentities.remove(identity);
+            java.util.Iterator<RangeWindow> rows=rangeWindows.values().iterator();
+            while(rows.hasNext()){
+                RangeWindow row=rows.next();
+                if(identity.equals(row.identity)){rangeBytes-=row.bytes.length;rows.remove();}
+            }
+        }
+    }
+    private void rememberRange(String scope,RangeWindow window){
+        if(!scope.equals(windowScope)||!activeRangeIdentities.containsKey(window.identity))
+            return;
+        RangeWindow prior=rangeWindows.put(rangeKey(window.identity,window.start),window);
+        rangeBytes+=window.bytes.length-(prior==null?0:prior.bytes.length);
+        java.util.Iterator<RangeWindow> rows=rangeWindows.values().iterator();
+        while((rangeBytes>RANGE_MEMORY_LIMIT||rangeWindows.size()>RANGE_WINDOW_LIMIT)&&rows.hasNext()){
+            RangeWindow old=rows.next();rangeBytes-=old.bytes.length;rows.remove();
+        }
+    }
+    private RangeWindow window(FgTeraboxClient.PinnedFile file,String identity,long offset,int count)throws Exception{
+        for(;;){
+            client.requireRangeScope(file.scope);
+            RangeFlight flight=null;
+            boolean owner=false;
+            synchronized(rangeLock){
+                String recent=null;
+                for(Map.Entry<String,RangeWindow> entry:rangeWindows.entrySet()){
+                    RangeWindow cached=entry.getValue();
+                    if(identity.equals(cached.identity)&&cached.contains(offset))
+                        recent=entry.getKey();
+                }
+                if(recent!=null)return rangeWindows.get(recent);
+                for(RangeFlight existing:rangeFlights)
+                    if(identity.equals(existing.identity)&&offset>=existing.start&&offset<existing.end){
+                        flight=existing;break;
+                    }
+                if(flight==null){
+                    flight=new RangeFlight(identity,offset,count,file);
+                    rangeFlights.add(flight);owner=true;
+                }
+            }
+            try{
+                if(owner)flight.work.run();
+                RangeWindow ready=flight.work.get();
+                client.requireRangeScope(file.scope);
+                if(owner)synchronized(rangeLock){rememberRange(file.scope,ready);}
+                if(ready.contains(offset))return ready;
+                // CDN may legitimately return less than the requested window;
+                // a follower beyond that response asks for its own suffix.
+                synchronized(rangeLock){rangeFlights.remove(flight);}
+            }catch(java.util.concurrent.ExecutionException failure){
+                Throwable cause=failure.getCause();
+                if(cause instanceof Exception)throw (Exception)cause;
+                if(cause instanceof Error)throw (Error)cause;
+                throw new IOException("TeraBox range failed",cause);
+            }catch(InterruptedException stopped){
+                Thread.currentThread().interrupt();throw stopped;
+            }finally{
+                if(owner)synchronized(rangeLock){rangeFlights.remove(flight);}
+            }
+        }
+    }
+
     @Override public ParcelFileDescriptor openDocument(String documentId, String mode, CancellationSignal signal)
             throws java.io.FileNotFoundException {
         if (!"r".equals(mode)) throw new java.io.FileNotFoundException("Cloud provider is read-only");
         try {
             if(isContinuation(documentId))throw new IOException("Cannot open a pagination folder as a file");
-            String cloudPath = path(documentId);
+            String cloudPath=path(documentId);
+            final String scope=client.metadataScope();
+            client.requireRangeScope(scope);
             long size=hintedLength(documentId);
             if(size<0){
                 JSONObject details=client.fileDetails(cloudPath);
                 if(details.optInt("isdir",0)!=0)throw new IOException("Cannot open a cloud folder");
                 size=details.optLong("size",-1);
             }
+            client.requireRangeScope(scope);
             if(size<0)throw new IOException("TeraBox did not supply a valid file length");
             final long fileSize=size;
             final String lowerPath=cloudPath.toLowerCase(java.util.Locale.ROOT);
@@ -592,53 +713,60 @@ public final class FgTeraboxDocumentsProvider extends DocumentsProvider {
                 lowerPath.endsWith(".cbz")||lowerPath.endsWith(".epub");
             final boolean kkCard=lowerPath.startsWith("/apps/koikatsu/koikatsu cards/")&&
                 lowerPath.endsWith(".png");
-            StorageManager storage = (StorageManager)getContext().getSystemService(Context.STORAGE_SERVICE);
+            StorageManager storage=(StorageManager)getContext().getSystemService(Context.STORAGE_SERVICE);
             return storage.openProxyFileDescriptor(ParcelFileDescriptor.MODE_READ_ONLY,
                 new ProxyFileDescriptorCallback() {
-                    private long blockOffset = -1;
-                    private byte[] block;
+                    private long lastWindowEnd=-1;
+                    private int lastWindowBytes;
+                    private FgTeraboxClient.PinnedFile file;
+                    private String identity;
+                    private boolean released;
                     @Override public long onGetSize() { return fileSize; }
-                    @Override public synchronized int onRead(long offset, int request, byte[] data)
+                    @Override public synchronized int onRead(long offset,int request,byte[] data)
                             throws android.system.ErrnoException {
                         try {
-                            if (signal != null && signal.isCanceled()) throw new IOException("Read cancelled");
-                            if (request == 0 || offset >= fileSize) return 0;
-                            if (offset < 0) throw new IOException("Negative file offset");
-                            int remaining = (int)Math.min(request, fileSize - offset);
-                            int done = 0;
-                            while (done < remaining) {
-                                long position = offset + done;
-                                if (block == null || position < blockOffset ||
-                                    position >= blockOffset + block.length) {
-                                    boolean sequential=block!=null&&position==blockOffset+block.length;
-                                    // PNG header/preview work keeps the ordinary small
-                                    // window. Only contiguous data reads on the same
-                                    // active KK card FD grow toward its request bound.
-                                    int initial=archive?1024*1024:512*1024;
-                                    int window=archive&&sequential?
-                                        Math.min(8*1024*1024,Math.max(initial,block.length*2)):initial;
-                                    if(kkCard&&sequential)
-                                        window=Math.min(2*1024*1024,Math.max(initial,block.length*2));
-                                    int fetch=(int)Math.min((long)window,fileSize-position);
-                                    byte[] next=client.readRange(cloudPath,position,fetch);
-                                    if(next==null||next.length<=0||next.length>fetch)throw new IOException("Incomplete cloud range");
-                                    blockOffset=position;block=next;
-                                    if (block.length == 0) throw new IOException("Unexpected end of cloud file");
-                                }
-                                int index = (int)(position - blockOffset);
-                                int count = Math.min(remaining - done, block.length - index);
-                                System.arraycopy(block, index, data, done, count);
-                                done += count;
+                            if(released||(signal!=null&&signal.isCanceled()))throw new IOException("Read cancelled");
+                            client.requireRangeScope(scope);
+                            if(offset<0||request<0)throw new IOException("Invalid cloud range");
+                            if(request==0||offset>=fileSize)return 0;
+                            if(file==null){
+                                FgTeraboxClient.PinnedFile pinned=client.pinRangeFile(cloudPath,scope,fileSize);
+                                identity=retain(scope,pinned);file=pinned;
                             }
+                            int remaining=(int)Math.min(request,fileSize-offset);
+                            int done=0;
+                            while(done<remaining){
+                                if(signal!=null&&signal.isCanceled())throw new IOException("Read cancelled");
+                                long position=offset+done;
+                                boolean sequential=position==lastWindowEnd;
+                                int initial=archive?1024*1024:512*1024;
+                                int window=archive&&sequential?
+                                    Math.min(8*1024*1024,Math.max(initial,lastWindowBytes*2)):initial;
+                                if(kkCard&&sequential)
+                                    window=Math.min(2*1024*1024,Math.max(initial,lastWindowBytes*2));
+                                int fetch=(int)Math.min((long)window,fileSize-position);
+                                RangeWindow shared=window(file,identity,position,fetch);
+                                lastWindowEnd=shared.end();lastWindowBytes=shared.bytes.length;
+                                int index=(int)(position-shared.start);
+                                int copy=Math.min(remaining-done,shared.bytes.length-index);
+                                System.arraycopy(shared.bytes,index,data,done,copy);
+                                done+=copy;
+                            }
+                            if(signal!=null&&signal.isCanceled())throw new IOException("Read cancelled");
+                            client.requireRangeScope(scope);
                             return done;
-                        } catch (Exception ex) {
-                            android.util.Log.w("FG_TERA_PROVIDER", "Range read unavailable: " + ex.getClass().getSimpleName());
-                            throw new android.system.ErrnoException("TeraBox read", android.system.OsConstants.EIO);
+                        }catch(Exception ex){
+                            if(signal!=null&&signal.isCanceled())
+                                throw new android.system.ErrnoException("TeraBox read",android.system.OsConstants.EINTR);
+                            android.util.Log.w("FG_TERA_PROVIDER","Range read unavailable: "+ex.getClass().getSimpleName());
+                            throw new android.system.ErrnoException("TeraBox read",android.system.OsConstants.EIO);
                         }
                     }
-                    @Override public void onRelease() { block = null; }
-                }, new Handler(rangeWorkers[(nextRangeWorker.getAndIncrement() & Integer.MAX_VALUE)%rangeWorkers.length].getLooper()));
-        } catch (Exception ex) { throw unavailable(ex); }
+                    @Override public synchronized void onRelease(){
+                        released=true;release(identity);identity=null;file=null;
+                    }
+                },new Handler(rangeWorkers[(nextRangeWorker.getAndIncrement()&Integer.MAX_VALUE)%rangeWorkers.length].getLooper()));
+        }catch(Exception ex){throw unavailable(ex);}
     }
     private static java.io.FileNotFoundException unavailable(Exception exception) {
         java.io.FileNotFoundException error = new java.io.FileNotFoundException(
